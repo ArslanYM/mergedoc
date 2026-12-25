@@ -26,7 +26,7 @@ MergeDoc runs **after** your CI pipeline succeeds on a merge to `main`. It:
 3. 📐 **Chunks** large diffs to fit within the LLM context window
 4. 🤖 **Generates** categorized release notes (Features, Fixes, Chores)
 5. 📝 **Updates** your `CHANGELOG.md` with a beautifully formatted entry
-6. 🚀 **Commits & pushes** the changelog back to `main`
+6. 🚀 **Commits & pushes** the changelog back to your default branch (or the `branch` input)
 
 ---
 
@@ -98,13 +98,16 @@ jobs:
 
 MergeDoc runs **immediately** when a PR is merged — no CI dependency needed.
 
+This uses `pull_request_target` so that PRs from forks are documented too (plain `pull_request` runs for forks get no secrets and a read-only token). It is safe because the job only checks out `main` and never runs code from the PR — do not add a checkout of the PR's head ref.
+
 Create `.github/workflows/release-notes.yml`:
 
 ```yaml
 name: "📝 Release Notes"
 
 on:
-  pull_request:
+  # Safe: only `main` is checked out; PR code is never executed.
+  pull_request_target:
     types: [closed]
     branches: [main]
 
@@ -142,10 +145,11 @@ jobs:
 | `github_token` | ✅ | — | GitHub token with `contents: write` and `pull-requests: read` |
 | `llm_api_key` | ✅ | — | API key for the LLM provider |
 | `llm_provider` | ❌ | `auto` | `auto` (detects from key), `openrouter`, `gemini`, `anthropic`, `openai` |
-| `model_name` | ❌ | Auto | `openrouter/auto`, `gemini-2.0-flash`, `claude-sonnet-4-20250514`, `gpt-4o` |
+| `model_name` | ❌ | Auto | `openrouter/free` (free models only), `gemini-3.6-flash`, `claude-sonnet-5-6`, `gpt-6-luna` |
 | `max_diff_tokens` | ❌ | `80000` | Max token budget for diff context |
 | `changelog_path` | ❌ | `CHANGELOG.md` | Path to your changelog file |
 | `excluded_files` | ❌ | See below | Comma-separated glob patterns to exclude |
+| `branch` | ❌ | Repo default branch | Branch to commit the changelog to (falls back to the checked-out branch, then `main`) |
 
 ### Default Excluded Files
 
@@ -153,7 +157,7 @@ The following are always excluded from analysis:
 - **Lockfiles**: `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`
 - **Generated**: `*.generated.*`, `*.min.js`, `*.min.css`
 - **Binary/Media**: Images, fonts, videos, PDFs, WASM
-- **Build Output**: `dist/**`
+- **Build Output**: `**/dist/**`
 
 You can add additional patterns via the `excluded_files` input.
 
@@ -178,7 +182,11 @@ You can add additional patterns via the `excluded_files` input.
 
 - name: Post to Slack
   if: steps.mergedoc.outputs.changelog_updated == 'true'
-  run: echo "${{ steps.mergedoc.outputs.release_notes }}"
+  # Always pass outputs via env — interpolating ${{ }} into `run:` lets
+  # backticks or $(...) in the notes execute as shell commands.
+  env:
+    NOTES: ${{ steps.mergedoc.outputs.release_notes }}
+  run: printf '%s\n' "$NOTES"
 ```
 
 ---
@@ -189,6 +197,7 @@ MergeDoc generates entries following [Keep a Changelog](https://keepachangelog.c
 
 ```markdown
 ## [2026-04-11] — PR #42: Add user authentication
+<!-- mergedoc:pr-42 -->
 
 > Authored by [@developer](https://github.com/developer)
 
@@ -222,11 +231,17 @@ MergeDoc uses GitHub's `workflow_run` event for reliable post-CI triggering:
                                               conclusion == 'success'
 ```
 
-**Why not `pull_request: closed`?** That event fires immediately when a PR is merged — before CI has finished running. If CI fails, you'd still generate release notes for broken code.
+**Why not `pull_request_target: closed`** (Option B)? That event fires immediately when a PR is merged — before CI has finished running. If CI fails, you'd still generate release notes for broken code.
 
 **Why `workflow_run`?** It waits for your CI workflow to complete and lets you check the conclusion before proceeding. This guarantees release notes are only generated for green builds.
 
 > **Note:** The `[skip ci]` tag in MergeDoc's commit message prevents the CI → MergeDoc → CI → MergeDoc infinite loop.
+
+### Re-runs and concurrent merges
+
+- **Re-runs are safe.** Each entry carries a hidden `<!-- mergedoc:pr-N -->` marker. If the changelog already has an entry for the PR, MergeDoc skips the run and sets `changelog_updated` to `false`.
+- **Concurrent merges are safe.** If another run pushed first, MergeDoc resets to the latest branch, re-inserts its entry and pushes again (up to 3 attempts).
+- **PR lookup.** With `pull_request_target`, the PR comes straight from the event. With `workflow_run`, MergeDoc looks up the PR whose merge commit matches (or that was merged into the target branch), retrying briefly while GitHub indexes the merge.
 
 ---
 
@@ -238,10 +253,11 @@ MergeDoc intelligently handles large PRs that exceed the LLM context window:
 2. **Rank** — Prioritizes source code files over configs and docs
 3. **Pack** — Greedily packs files into token-budget chunks
 4. **Map-Reduce** — If multiple chunks are needed:
-   - Each chunk is independently summarized
+   - Each chunk is independently summarized (at most 8 chunks; lower-priority files beyond that are dropped with a warning)
    - Summaries are synthesized into the final release notes
+5. **Sanitize** — Wrapping code fences and chatty preambles are stripped; output with no bullet points fails the run instead of being committed
 
-This ensures even 100+ file PRs produce coherent, complete release notes.
+Files GitHub returns without a patch (renames, very large diffs) are included as a one-line summary, and a warning is logged if the PR has more files than the API returns (3,000 max).
 
 ---
 
@@ -261,7 +277,7 @@ Go to **Settings → Actions → General → Workflow permissions** and ensure *
 
 ### Branch Protection
 
-If `main` has branch protection rules, you must either:
+If your target branch has branch protection rules, you must either:
 1. Allow `github-actions[bot]` to bypass protection rules, or
 2. Use a Personal Access Token (PAT) instead of `GITHUB_TOKEN`
 
@@ -299,6 +315,8 @@ src/
 ├── llm/
 │   ├── types.ts              # Provider-agnostic interfaces
 │   ├── provider.ts           # Provider factory
+│   ├── http.ts               # fetch with timeout & retry
+│   ├── openrouter.ts         # OpenRouter provider (free models)
 │   ├── gemini.ts             # Google Gemini provider (free tier)
 │   ├── anthropic.ts          # Anthropic (Claude) provider
 │   ├── openai.ts             # OpenAI (GPT) provider

@@ -6,7 +6,7 @@ export interface Config {
     llmApiKey: string;
     /** Which LLM provider to use */
     llmProvider: LLMProviderName;
-    /** Model identifier (e.g. "claude-sonnet-4-20250514", "gpt-4o") */
+    /** Model identifier (e.g. "claude-sonnet-5-6", "gpt-6-luna") */
     modelName: string;
     /** Maximum token budget for diff context */
     maxDiffTokens: number;

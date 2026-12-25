@@ -11,12 +11,19 @@
 #   1. Repository secret LLM_API_KEY must be set
 #      (Free option: get a Gemini key at https://aistudio.google.com/apikey)
 #   2. Settings > Actions > General > Workflow permissions = "Read and write"
+#
+# Why pull_request_target (not pull_request)?
+#   `pull_request` runs for PRs from forks get a read-only token and no
+#   secrets, so external contributions would never be documented.
+#   `pull_request_target` runs in the context of the base repository. That is
+#   safe here because this job only checks out `main` and never checks out or
+#   executes code from the PR. Do NOT add a checkout of the PR head ref here.
 # ─────────────────────────────────────────────────────────────────────────────
 
 name: "📝 Release Notes"
 
 on:
-  pull_request:
+  pull_request_target:
     types: [closed]
     branches: [main]
 
@@ -46,15 +53,22 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           llm_api_key: ${{ secrets.LLM_API_KEY }}
-          # llm_provider defaults to 'gemini' (free). Alternatives:
-          # llm_provider: "anthropic"
-          # llm_provider: "openai"
+          # llm_provider defaults to 'auto' (detected from the key prefix).
+          # Set it explicitly to "openrouter", "gemini", "anthropic" or "openai".
+          # branch defaults to the repository's default branch.
 
       - name: Summary
         if: steps.mergedoc.outputs.changelog_updated == 'true'
+        # Pass outputs through env vars — never interpolate ${{ }} into the
+        # script itself, or backticks / $(...) in the notes would run as shell.
+        env:
+          NOTES: ${{ steps.mergedoc.outputs.release_notes }}
+          FILES: ${{ steps.mergedoc.outputs.files_analyzed }}
         run: |
-          echo "### 📝 Changelog Updated" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Files analyzed: ${{ steps.mergedoc.outputs.files_analyzed }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "${{ steps.mergedoc.outputs.release_notes }}" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "### 📝 Changelog Updated"
+            echo ""
+            printf 'Files analyzed: %s\n' "$FILES"
+            echo ""
+            printf '%s\n' "$NOTES"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -25,7 +25,8 @@ jobs:
     runs-on: ubuntu-latest
 
     # Only run when CI succeeded on a push event (merge commits are pushes).
-    # This filters out: failed CI runs, manual re-runs, PR syncs, etc.
+    # This filters out failed CI runs and PR syncs. Re-runs still pass this
+    # check; MergeDoc skips PRs that already have a changelog entry.
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push'
@@ -48,15 +49,22 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           llm_api_key: ${{ secrets.LLM_API_KEY }}
-          # llm_provider defaults to 'gemini' (free). Alternatives:
-          # llm_provider: "anthropic"
-          # llm_provider: "openai"
+          # llm_provider defaults to 'auto' (detected from the key prefix).
+          # Set it explicitly to "openrouter", "gemini", "anthropic" or "openai".
+          # branch defaults to the repository's default branch.
 
       - name: Summary
         if: steps.mergedoc.outputs.changelog_updated == 'true'
+        # Pass outputs through env vars — never interpolate ${{ }} into the
+        # script itself, or backticks / $(...) in the notes would run as shell.
+        env:
+          NOTES: ${{ steps.mergedoc.outputs.release_notes }}
+          FILES: ${{ steps.mergedoc.outputs.files_analyzed }}
         run: |
-          echo "### 📝 Changelog Updated" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Files analyzed: ${{ steps.mergedoc.outputs.files_analyzed }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "${{ steps.mergedoc.outputs.release_notes }}" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "### 📝 Changelog Updated"
+            echo ""
+            printf 'Files analyzed: %s\n' "$FILES"
+            echo ""
+            printf '%s\n' "$NOTES"
+          } >> "$GITHUB_STEP_SUMMARY"
