@@ -1,5 +1,6 @@
 import * as core from "@actions/core";
 import type { LLMProvider } from "./types";
+import { fetchWithRetry, truncationError } from "./http";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Anthropic (Claude) — Raw fetch implementation
@@ -42,7 +43,7 @@ export class AnthropicProvider implements LLMProvider {
       messages,
     };
 
-    const response = await fetch(ANTHROPIC_API_URL, {
+    const response = await fetchWithRetry(ANTHROPIC_API_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -50,7 +51,7 @@ export class AnthropicProvider implements LLMProvider {
         "anthropic-version": ANTHROPIC_API_VERSION,
       },
       body: JSON.stringify(body),
-    });
+    }, { label: this.name });
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -61,15 +62,28 @@ export class AnthropicProvider implements LLMProvider {
 
     const data = (await response.json()) as AnthropicResponse;
 
-    const text = data.content
+    if (data.usage) {
+      core.info(
+        `   Tokens used: ${data.usage.input_tokens} in / ${data.usage.output_tokens} out`
+      );
+    }
+
+    if (data.stop_reason === "max_tokens") {
+      throw truncationError(this.name, "stop_reason=max_tokens");
+    }
+
+    const text = (data.content ?? [])
       .filter((block) => block.type === "text")
-      .map((block) => block.text)
-      .join("\n");
+      .map((block) => block.text ?? "")
+      .join("\n")
+      .trim();
 
-    core.info(
-      `   Tokens used: ${data.usage.input_tokens} in / ${data.usage.output_tokens} out`
-    );
+    if (!text) {
+      throw new Error(
+        `Anthropic returned empty content (stop_reason=${data.stop_reason}).`
+      );
+    }
 
-    return text.trim();
+    return text;
   }
 }

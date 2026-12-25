@@ -16,7 +16,7 @@ export interface Config {
   /** Which LLM provider to use */
   llmProvider: LLMProviderName;
 
-  /** Model identifier (e.g. "claude-sonnet-4-20250514", "gpt-4o") */
+  /** Model identifier (e.g. "claude-sonnet-5-6", "gpt-6-luna") */
   modelName: string;
 
   /** Maximum token budget for diff context */
@@ -31,10 +31,10 @@ export interface Config {
 
 /** Default models per provider */
 const DEFAULT_MODELS: Record<LLMProviderName, string> = {
-  anthropic: "claude-sonnet-4-20250514",
-  openai: "gpt-4o",
-  gemini: "gemini-2.0-flash",
-  openrouter: "openrouter/auto",
+  anthropic: "claude-sonnet-5-6",
+  openai: "gpt-6-luna",
+  gemini: "gemini-3.6-flash",
+  openrouter: "openrouter/free",
 };
 
 const VALID_PROVIDERS: LLMProviderName[] = [

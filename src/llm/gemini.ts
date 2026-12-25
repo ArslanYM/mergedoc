@@ -1,13 +1,14 @@
 import * as core from "@actions/core";
 import type { LLMProvider } from "./types";
+import { fetchWithRetry, truncationError } from "./http";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Google Gemini — Raw fetch implementation (FREE TIER)
 // ─────────────────────────────────────────────────────────────────────────────
 //
-// Gemini 2.0 Flash is completely free:
-//   - 15 requests/minute, 1 million tokens/minute, 1500 requests/day
+// Gemini Flash models have a free tier (rate limits vary by model):
 //   - No credit card required — just grab a key from https://aistudio.google.com/apikey
+//   - Default model: gemini-3.6-flash (stable; replacement for the retired 2.0 Flash)
 //
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -18,11 +19,12 @@ interface GeminiContent {
 }
 
 interface GeminiResponse {
-  candidates: Array<{
-    content: { parts: Array<{ text: string }>; role: string };
-    finishReason: string;
+  candidates?: Array<{
+    content?: { parts?: Array<{ text?: string }>; role: string };
+    finishReason?: string;
   }>;
-  usageMetadata: {
+  promptFeedback?: { blockReason?: string };
+  usageMetadata?: {
     promptTokenCount: number;
     candidatesTokenCount: number;
     totalTokenCount: number;
@@ -53,17 +55,19 @@ export class GeminiProvider implements LLMProvider {
       contents,
       generationConfig: {
         temperature: 0.3,
-        maxOutputTokens: 4096,
+        // Gemini 2.5+ thinking tokens count against this budget, so leave room
+        // beyond the visible notes to avoid a spurious MAX_TOKENS truncation.
+        maxOutputTokens: 16384,
       },
     };
 
-    const response = await fetch(url, {
+    const response = await fetchWithRetry(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
-    });
+    }, { label: this.name });
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -74,20 +78,36 @@ export class GeminiProvider implements LLMProvider {
 
     const data = (await response.json()) as GeminiResponse;
 
-    if (!data.candidates || data.candidates.length === 0) {
-      throw new Error("Gemini returned no candidates in the response.");
-    }
-
-    const text = data.candidates[0].content.parts
-      .map((part) => part.text)
-      .join("\n");
-
     if (data.usageMetadata) {
       core.info(
         `   Tokens used: ${data.usageMetadata.promptTokenCount} in / ${data.usageMetadata.candidatesTokenCount} out`
       );
     }
 
-    return text.trim();
+    const candidate = data.candidates?.[0];
+
+    if (!candidate) {
+      const block = data.promptFeedback?.blockReason;
+      throw new Error(
+        `Gemini returned no candidates in the response${block ? ` (blockReason=${block})` : ""}.`
+      );
+    }
+
+    if (candidate.finishReason === "MAX_TOKENS") {
+      throw truncationError(this.name, "finishReason=MAX_TOKENS");
+    }
+
+    const text = (candidate.content?.parts ?? [])
+      .map((part) => part.text ?? "")
+      .join("\n")
+      .trim();
+
+    if (!text) {
+      throw new Error(
+        `Gemini returned no text (finishReason=${candidate.finishReason}, blockReason=${data.promptFeedback?.blockReason}).`
+      );
+    }
+
+    return text;
   }
 }

@@ -1,5 +1,6 @@
 import * as core from "@actions/core";
 import type { LLMProvider } from "./types";
+import { fetchWithRetry, truncationError } from "./http";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // OpenAI (GPT) — Raw fetch implementation
@@ -15,7 +16,7 @@ interface ChatMessage {
 interface OpenAIResponse {
   id: string;
   choices: Array<{
-    message: { role: string; content: string };
+    message: { role: string; content: string | null; refusal?: string | null };
     finish_reason: string;
   }>;
   usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
@@ -37,21 +38,20 @@ export class OpenAIProvider implements LLMProvider {
       { role: "user", content: userPrompt },
     ];
 
-    const body = {
-      model: this.model,
-      messages,
-      max_tokens: 4096,
-      temperature: 0.3,
-    };
+    // Reasoning models reject max_tokens and non-default temperature, and
+    // count hidden reasoning tokens against the output budget.
+    const body = isReasoningModel(this.model)
+      ? { model: this.model, messages, max_completion_tokens: 16384 }
+      : { model: this.model, messages, max_tokens: 4096, temperature: 0.3 };
 
-    const response = await fetch(OPENAI_API_URL, {
+    const response = await fetchWithRetry(OPENAI_API_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${this.apiKey}`,
       },
       body: JSON.stringify(body),
-    });
+    }, { label: this.name });
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -66,12 +66,36 @@ export class OpenAIProvider implements LLMProvider {
       throw new Error("OpenAI returned no choices in the response.");
     }
 
-    const text = data.choices[0].message.content;
+    if (data.usage) {
+      core.info(
+        `   Tokens used: ${data.usage.prompt_tokens} in / ${data.usage.completion_tokens} out`
+      );
+    }
 
-    core.info(
-      `   Tokens used: ${data.usage.prompt_tokens} in / ${data.usage.completion_tokens} out`
-    );
+    const choice = data.choices[0];
 
-    return text.trim();
+    if (choice?.finish_reason === "length") {
+      throw truncationError(this.name, "finish_reason=length");
+    }
+
+    const text = (choice?.message?.content ?? "").trim();
+
+    if (!text) {
+      const refusal = choice?.message?.refusal ? `, refusal: ${choice.message.refusal}` : "";
+      throw new Error(
+        `OpenAI returned empty content (finish_reason=${choice?.finish_reason}${refusal}).`
+      );
+    }
+
+    return text;
   }
+}
+
+/**
+ * Whether the model is an OpenAI reasoning model (o1/o3/o4 series, gpt-5 and
+ * later). These require max_completion_tokens and only accept the default
+ * temperature.
+ */
+export function isReasoningModel(model: string): boolean {
+  return /^(o\d|gpt-([5-9]|\d{2,}))/i.test(model);
 }

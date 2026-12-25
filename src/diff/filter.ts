@@ -1,10 +1,15 @@
+import * as core from "@actions/core";
 import type { DiffFile } from "../github/pr";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // File Filter — Exclusion logic for diff files
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Files that are always excluded regardless of user configuration */
+/**
+ * Files that are always excluded regardless of user configuration.
+ * Patterns without a '/' match the basename at any depth (gitignore-style);
+ * patterns containing a '/' match the full repo-relative path.
+ */
 const ALWAYS_EXCLUDED = [
   "package-lock.json",
   "yarn.lock",
@@ -31,7 +36,7 @@ const ALWAYS_EXCLUDED = [
   "*.zip",
   "*.tar.gz",
   "*.wasm",
-  "dist/**",
+  "**/dist/**",
 ];
 
 /** Source code extensions ranked by analysis priority (higher = more important) */
@@ -64,29 +69,103 @@ const PRIORITY_EXTENSIONS: Record<string, number> = {
   ".txt":   10,
 };
 
+export interface FilterStats {
+  /** Files removed because they matched an exclusion pattern */
+  excluded: string[];
+
+  /** Files with no patch and no line changes (binary, empty or mode-only) */
+  binary: string[];
+
+  /**
+   * Text files for which GitHub returned no patch (pure renames/copies, or
+   * diffs too large to display). They are kept with a synthetic one-line
+   * patch so the LLM still knows they changed.
+   */
+  noPatch: string[];
+}
+
+export interface FilterResult {
+  /** Files to analyze, sorted by priority (highest first) */
+  files: DiffFile[];
+
+  /** Breakdown of what was excluded or degraded */
+  stats: FilterStats;
+}
+
+/** A DiffFile that may carry the previous name of a renamed/copied file */
+type MaybeRenamedFile = DiffFile & { previousFilename?: string };
+
 /**
  * Filters out excluded files and sorts by analysis priority.
- * Binary files (those without a patch) are always excluded.
+ * Binary files (no patch and no line changes) are always excluded.
+ *
+ * Kept for backward compatibility — see {@link filterAndRankFilesWithStats}
+ * for the variant that also reports what was dropped.
  */
 export function filterAndRankFiles(
   files: DiffFile[],
   excludedPatterns: string[]
 ): DiffFile[] {
+  return filterAndRankFilesWithStats(files, excludedPatterns).files;
+}
+
+/**
+ * Filters out excluded files, sorts by analysis priority, and reports
+ * excluded / binary / patch-less files separately.
+ *
+ * Files without a patch are not assumed to be binary: renames/copies and
+ * text files whose diff GitHub omitted (too large) are kept with a synthetic
+ * placeholder patch, listed in `stats.noPatch`, and logged.
+ */
+export function filterAndRankFilesWithStats(
+  files: DiffFile[],
+  excludedPatterns: string[]
+): FilterResult {
   const allPatterns = [...ALWAYS_EXCLUDED, ...excludedPatterns];
+  const stats: FilterStats = { excluded: [], binary: [], noPatch: [] };
+  const kept: DiffFile[] = [];
 
-  return files
-    .filter((file) => {
-      // Exclude files without patches (binary files)
-      if (!file.patch) return false;
+  for (const file of files as MaybeRenamedFile[]) {
+    // Check against exclusion patterns first (lockfiles, images, ...)
+    if (allPatterns.some((pattern) => minimatch(file.filename, pattern))) {
+      stats.excluded.push(file.filename);
+      continue;
+    }
 
-      // Check against exclusion patterns
-      return !allPatterns.some((pattern) => minimatch(file.filename, pattern));
-    })
-    .sort((a, b) => {
-      const priorityA = getFilePriority(a.filename);
-      const priorityB = getFilePriority(b.filename);
-      return priorityB - priorityA;
-    });
+    if (file.patch) {
+      kept.push(file);
+      continue;
+    }
+
+    // No patch — work out why
+    if (file.status === "renamed" || file.status === "copied") {
+      const from = file.previousFilename ? ` from ${file.previousFilename}` : "";
+      stats.noPatch.push(file.filename);
+      kept.push({ ...file, patch: `[${file.status}${from}, no content diff available]` });
+    } else if (file.additions + file.deletions > 0) {
+      stats.noPatch.push(file.filename);
+      kept.push({
+        ...file,
+        patch: `[diff omitted by GitHub (too large): +${file.additions}/-${file.deletions}]`,
+      });
+    } else {
+      stats.binary.push(file.filename);
+    }
+  }
+
+  if (stats.binary.length > 0) {
+    core.info(`   Skipped ${stats.binary.length} binary/empty file(s) without a patch.`);
+  }
+  if (stats.noPatch.length > 0) {
+    core.warning(
+      `⚠️  ${stats.noPatch.length} file(s) have no patch from GitHub (rename or diff too large); ` +
+        `included as summary only: ${stats.noPatch.join(", ")}`
+    );
+  }
+
+  kept.sort((a, b) => getFilePriority(b.filename) - getFilePriority(a.filename));
+
+  return { files: kept, stats };
 }
 
 /**
@@ -107,21 +186,39 @@ function getExtension(filename: string): string {
 }
 
 /**
- * Simple glob matching (supports * and ** patterns).
+ * Simple glob matching (supports *, ? and ** patterns).
  * Avoids pulling in a full glob library for a handful of patterns.
+ *
+ * - Patterns without a '/' match against the basename (gitignore-style),
+ *   so `*.min.js` matches `public/vendor/jquery.min.js`.
+ * - Patterns containing a '/' match against the full repo-relative path
+ *   (a leading '/' is ignored).
+ * - A `**` path segment matches zero or more directories; a trailing
+ *   `/**` matches everything under that directory.
  */
 export function minimatch(filename: string, pattern: string): boolean {
   // Direct match
   if (filename === pattern) return true;
 
-  // Convert glob pattern to regex
+  let subject = filename;
+  if (!pattern.includes("/")) {
+    subject = filename.slice(filename.lastIndexOf("/") + 1);
+  } else if (pattern.startsWith("/")) {
+    pattern = pattern.slice(1);
+  }
+
+  // Convert glob pattern to regex (\0-delimited placeholders protect globstars)
   const regexStr = pattern
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")  // Escape special regex chars (except * and ?)
-    .replace(/\*\*/g, "{{GLOBSTAR}}")        // Temporary placeholder for **
-    .replace(/\*/g, "[^/]*")                 // * matches anything except /
-    .replace(/\?/g, "[^/]")                  // ? matches single char except /
-    .replace(/\{\{GLOBSTAR\}\}/g, ".*");     // ** matches everything including /
+    .replace(/\*\*\//g, "\0D\0")             // "**/"  → zero or more directories
+    .replace(/\/\*\*$/, "\0T\0")             // trailing "/**" → anything below
+    .replace(/\*\*/g, "\0G\0")                // any other ** → anything
+    .replace(/\*/g, "[^/]*")                  // * matches anything except /
+    .replace(/\?/g, "[^/]")                   // ? matches single char except /
+    .replace(/\0D\0/g, "(?:.*/)?")
+    .replace(/\0T\0/g, "(?:/.*)?")
+    .replace(/\0G\0/g, ".*");
 
   const regex = new RegExp(`^${regexStr}$`);
-  return regex.test(filename);
+  return regex.test(subject);
 }
